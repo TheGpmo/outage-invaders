@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Outage Invaders</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; width: min(100vw, calc(100vh * 4 / 3)); height: auto; aspect-ratio: 4 / 3;
+           cursor: crosshair; image-rendering: auto; }
+</style>
+</head>
+<body>
+<canvas id="game" width="800" height="600"></canvas>
+<script id="logic">
+// Pure, DOM-free game rules. Tested by tests/logic.test.html.
+(function (window) {
+  const SERVICES = [
+    { id: 'github',     label: 'GitHub',     color: '#24292f', accent: '#ffffff', error: '502 Unicorn Overload' },
+    { id: 'claude',     label: 'Claude',     color: '#d97757', accent: '#fff4ec', error: '529 Overloaded' },
+    { id: 'snyk',       label: 'Snyk',       color: '#4c4a73', accent: '#ffffff', error: 'Scan timed out' },
+    { id: 'website',    label: 'Website',    color: '#1f6feb', accent: '#cfe3ff', error: '404 Not Found' },
+    { id: 'o365',       label: 'O365',       color: '#eb3c00', accent: '#ffffff', error: 'Something went wrong' },
+    { id: 'teams',      label: 'Teams',      color: '#5059c9', accent: '#ffffff', error: 'Reconnecting…' },
+    { id: 'slack',      label: 'Slack',      color: '#4a154b', accent: '#ecb22e', error: 'Trouble connecting' },
+    { id: 'jira',       label: 'Jira',       color: '#0052cc', accent: '#ffffff', error: '503 Service Unavailable' },
+    { id: 'confluence', label: 'Confluence', color: '#172b4d', accent: '#4c9aff', error: 'Page failed to load' },
+    { id: 'tempo',      label: 'Tempo',      color: '#00a3bf', accent: '#ffffff', error: 'Timesheet lost' },
+  ];
+  const ROWS = 5, COLS = 10, ORIGIN_X = 80, ORIGIN_Y = 70, GAP_X = 60, GAP_Y = 48;
+  const ENEMY = 40, EDGE = 20, DROP = 18;
+
+  function makeFormation(wave) {
+    const enemies = [];
+    for (let r = 0; r < ROWS; r++)
+      for (let c = 0; c < COLS; c++)
+        enemies.push({ x: ORIGIN_X + c * GAP_X, y: ORIGIN_Y + r * GAP_Y,
+          service: SERVICES[(r * 2 + c + wave) % SERVICES.length], alive: true });
+    return enemies;
+  }
+
+  function stepFormation(f, dt, width = 800) {
+    const alive = f.enemies.filter(e => e.alive);
+    if (!alive.length) return { dropped: false };
+    for (const e of alive) e.x += f.dir * f.speed * dt;
+    const right = width - EDGE - ENEMY;
+    const minX = Math.min(...alive.map(e => e.x)), maxX = Math.max(...alive.map(e => e.x));
+    // Only flip when out on the side we're heading toward, and pull back inside,
+    // so a long frame can't leave the formation outside and ping-pong it down the screen.
+    const shift = f.dir > 0 && maxX > right ? right - maxX : f.dir < 0 && minX < EDGE ? EDGE - minX : 0;
+    if (shift) {
+      f.dir = -f.dir;
+      for (const e of alive) { e.x += shift; e.y += DROP; }
+    }
+    return { dropped: shift !== 0 };
+  }
+
+  const formationSpeed = (wave, aliveFrac, creepAlive) =>
+    0.8 * (40 + 12 * wave) * (1 + 2 * (1 - aliveFrac)) * (creepAlive ? 1.5 : 1);
+  const creepSize = ageSec => Math.min(96, 24 + 10 * ageSec);
+  const isBossWave = wave => wave % 3 === 0;
+  const hits = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+  const canFire = (nowMs, lastShotMs, liveShots) => nowMs - lastShotMs >= 250 && liveShots < 4;
+  const clampDt = dt => Math.max(0, Math.min(dt, 0.05));
+  const invaded = (enemies, playerY) => enemies.some(e => e.alive && e.y + ENEMY >= playerY);
+
+  const HIGH_KEY = 'oi.highscore';
+  function loadHigh(storage) {
+    try { return parseInt(storage.getItem(HIGH_KEY), 10) || 0; } catch (e) { return 0; }
+  }
+  function saveHigh(storage, score) {
+    try { storage.setItem(HIGH_KEY, String(score)); } catch (e) { /* storage blocked: ignore */ }
+  }
+  const canRestart = (nowSec, overAtSec) => nowSec - overAtSec >= 1;
+  // Fire pacing, 15% slower than the original tuning. r is a 0..1 roll for jitter.
+  const FIRE_SLOW = 1.15;
+  const enemyFireInterval = (wave, r) => FIRE_SLOW * Math.max(0.4, 1.2 - 0.08 * wave) * (0.6 + 0.8 * r);
+  const bossFireInterval = wave => FIRE_SLOW * Math.max(0.7, 1.5 - 0.05 * wave);
+  // Where/when/how Scope Creep shows up this wave. rng() returns 0..1.
+  function creepSpawn(rng) {
+    return {
+      delay: 5 + 7 * rng(),          // seconds into the wave
+      frac: 0.5 + 0.25 * rng(),      // or once this share of the wave is left
+      speed: 40 + 40 * rng(),
+      from: ['left', 'right', 'top'][Math.min(2, Math.floor(rng() * 3))],
+      x: 60 + 680 * rng(),           // drop-in point when entering from the top
+    };
+  }
+  const points = (kind, wave) => ({ service: 10, creep: 100, boss: 1000, meeting: 1500 }[kind] || 0) * wave;
+
+  // What enemy shots say. Formation mixes errors with work interruptions; each boss has its own pool.
+  const SHOT_TEXT = {
+    error:   ['ERR', '503', '500', '404', 'TIMEOUT', 'NULL', 'SEGFAULT', '429'],
+    work:    ['STANDUP', 'SCRUM', 'INTERN', 'SYNC', '1:1', 'RETRO', 'REORG', 'PING', 'QUICK Q', 'OOO', 'TPS RPT', 'AUDIT'],
+    aws:     ['ERR', '503', 'us-east-1', 'THROTTLED', 'TIMEOUT', 'DNS'],
+    meeting: ['INVITE', 'AGENDA?', '+1 HR', 'RECURRING', 'CAMERA ON', 'YOU\'RE MUTED', 'CIRCLE BACK', 'QUICK SYNC', 'RUNNING LATE'],
+  };
+  const SHOT_COLOR = { error: '#ff4040', work: '#ffb347', aws: '#ff9900', meeting: '#7fb2ff' };
+  const pick = (list, r) => list[Math.min(list.length - 1, Math.floor(r * list.length))];
+  function bulletLabel(source, r) {
+    if (source === 'formation') {
+      const pool = r < 0.5 ? 'error' : 'work', r2 = r < 0.5 ? r * 2 : (r - 0.5) * 2;
+      return { text: pick(SHOT_TEXT[pool], r2), color: SHOT_COLOR[pool] };
+    }
+    return { text: pick(SHOT_TEXT[source], r), color: SHOT_COLOR[source] };
+  }
+  const bulletWidth = text => 8 + 7 * text.length;
+
+  // Secret boss: sit still 8s during a normal wave, or type "meeting". Once per game.
+  const SECRET_CODE = 'meeting', SECRET_IDLE = 8;
+  const secretMeetingDue = s => !s.used && !s.bossActive && !s.bossWave &&
+    (s.idleSec >= SECRET_IDLE || s.typed.endsWith(SECRET_CODE));
+
+  window.OI = { SERVICES, ENEMY, makeFormation, stepFormation, formationSpeed, creepSize, isBossWave,
+    hits, canFire, clampDt, invaded, loadHigh, saveHigh, canRestart, enemyFireInterval, bossFireInterval, creepSpawn, points, SHOT_TEXT, bulletLabel, bulletWidth, secretMeetingDue };
+})(window);
+</script>
+<script id="game">
+(function () {
+  const OI = window.OI;
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = 800, H = 600, PLAYER_Y = 550, FONT = 'ui-monospace, Menlo, Consolas, monospace';
+  const GLYPHS = 'アイウエオカキクケコサシスセソタチツテト0123456789{}<>;=$#';
+  const AWS = { id: 'aws', label: 'AWS', color: '#232f3e', accent: '#ff9900' };
+  const MEETING = { id: 'meeting', label: 'Unexpected Meeting', color: '#f4f6fb', accent: '#d93025' };
+  const BOSS_STYLE = {
+    aws:     { icon: AWS,     label: 'AWS OUTAGE — us-east-1',               bar: '#ff9900', bg: '#331a00', text: '#ffb84d' },
+    meeting: { icon: MEETING, label: 'UNEXPECTED MEETING — "Quick sync" (60 min)', bar: '#7fb2ff', bg: '#0d1a33', text: '#a9c8ff' },
+  };
+  const CREEP_LINES = ['+1 small tweak', 'quick ask…', 'while you\'re in there', 'one more field', 'can it also…'];
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const glyph = () => GLYPHS[(Math.random() * GLYPHS.length) | 0];
+
+  let store = null;
+  try { store = window.localStorage; } catch (e) { store = null; }
+
+  // ---------- input ----------
+  const keys = new Set();
+  let mouseX = null, lastInput = 'keys', mouseDown = false, time = 0;
+  const GAME_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' ', 'Spacebar'];
+  window.addEventListener('keydown', e => {
+    if (GAME_KEYS.includes(e.key)) e.preventDefault();
+    keys.add(e.key.toLowerCase());
+    G.idle = 0;
+    if (e.key.length === 1 && !e.metaKey && !e.ctrlKey) G.typed = ((G.typed || '') + e.key.toLowerCase()).slice(-16);
+    if (['arrowleft', 'arrowright', 'a', 'd'].includes(e.key.toLowerCase())) lastInput = 'keys';
+    if (e.key === 'Enter' && !e.repeat && restartAllowed()) newGame();
+    if (e.key.toLowerCase() === 'p') togglePause();
+  });
+  window.addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+  window.addEventListener('blur', () => { keys.clear(); mouseDown = false; if (G.state === 'playing') togglePause(); });
+  const toCanvasX = e => { const r = canvas.getBoundingClientRect(); return (e.clientX - r.left) * W / r.width; };
+  canvas.addEventListener('mousemove', e => { mouseX = toCanvasX(e); lastInput = 'mouse'; G.idle = 0; });
+  canvas.addEventListener('mousedown', e => {
+    e.preventDefault();
+    mouseX = toCanvasX(e);
+    G.idle = 0;
+    if (G.state === 'title' || G.state === 'gameover') { if (restartAllowed()) newGame(); return; }
+    if (G.state === 'paused') { togglePause(); return; }
+    mouseDown = true;
+  });
+  window.addEventListener('mouseup', () => { mouseDown = false; });
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+  // ---------- state ----------
+  const G = { state: 'title', high: OI.loadHigh(store) };
+
+  function newGame() {
+    Object.assign(G, { score: 0, lives: 3, wave: 0, shots: [], bullets: [], pops: [], parts: [],
+      player: { x: W / 2 - 24, y: PLAYER_Y, w: 48, h: 24, inv: 0 }, lastShot: -1e9, banner: null, newHigh: false, idle: 0, typed: '', secretUsed: false });
+    mouseDown = false;
+    startWave(1);
+  }
+
+  function startWave(n) {
+    G.wave = n; G.waveTime = 0; G.enemyFire = 1.5; G.shots = []; G.bullets = [];
+    G.creep = { alive: false, spawned: false, x: 0, y: 40, age: 0, dir: 1, line: 0, plan: OI.creepSpawn(Math.random) };
+    G.formation = { dir: 1, speed: 0, enemies: [], total: 0 };
+    G.boss = null; G.idle = 0;
+    if (OI.isBossWave(n)) {
+      const hp = Math.round(30 + 10 * (n / 3));
+      G.boss = { kind: 'aws', x: W / 2 - 60, y: 76, w: 120, h: 120, hp, max: hp, dir: 1, fire: 1.5, flash: 0 };
+      G.banner = { text: 'MAJOR INCIDENT: AWS OUTAGE', sub: 'us-east-1 is down. Everything is down.', t: 2.2, color: '#ff9900' };
+    } else {
+      G.formation.enemies = OI.makeFormation(n);
+      G.formation.total = G.formation.enemies.length;
+      G.banner = { text: `WAVE ${n}`, sub: 'Incoming outages', t: 1.6, color: '#00ff41' };
+    }
+    G.state = 'playing';
+  }
+
+  function togglePause() {
+    if (G.state === 'playing') G.state = 'paused';
+    else if (G.state === 'paused') G.state = 'playing';
+  }
+
+  function restartAllowed() {
+    return G.state === 'title' || (G.state === 'gameover' && OI.canRestart(time, G.overAt));
+  }
+
+  function gameOver() {
+    if (G.state === 'gameover') return;
+    G.state = 'gameover';
+    G.overAt = time; mouseDown = false;
+    if (G.score > G.high) { G.high = G.score; G.newHigh = true; OI.saveHigh(store, G.high); }
+  }
+
+  function pop(text, x, y, color) { G.pops.push({ text, x, y, t: 1.2, color }); }
+  function burst(x, y, color, n = 14) {
+    for (let i = 0; i < n; i++) G.parts.push({ x, y, vx: rand(-160, 160), vy: rand(-160, 120), t: rand(0.4, 0.8), color });
+  }
+
+  // ---------- update ----------
+  function update(dt) {
+    time += dt;
+    bgUpdate(dt);
+    if (G.state !== 'playing' && G.state !== 'waveClear') return;
+    G.waveTime += dt;
+    updatePlayer(dt);
+    updateShots(dt);
+    if (G.state === 'playing') {
+      checkSecret(dt);
+      if (G.boss) updateBoss(dt); else updateFormation(dt);
+      updateCreep(dt);
+      updateBullets(dt);
+    }
+    for (const p of G.parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * dt; p.t -= dt; }
+    G.parts = G.parts.filter(p => p.t > 0);
+    for (const p of G.pops) { p.y -= 30 * dt; p.t -= dt; }
+    G.pops = G.pops.filter(p => p.t > 0);
+    if (G.banner) { G.banner.t -= dt; if (G.banner.t <= 0) { const next = G.banner.next; G.banner = null; if (next) next(); } }
+  }
+
+  function updatePlayer(dt) {
+    const p = G.player;
+    const left = keys.has('arrowleft') || keys.has('a'), right = keys.has('arrowright') || keys.has('d');
+    if (left || right || keys.has(' ')) G.idle = 0;
+    if (left || right) p.x += ((right ? 1 : 0) - (left ? 1 : 0)) * 380 * dt;
+    else if (lastInput === 'mouse' && mouseX !== null) {
+      const target = mouseX - p.w / 2, step = 900 * dt;
+      p.x += Math.max(-step, Math.min(step, target - p.x));
+    }
+    p.x = Math.max(0, Math.min(W - p.w, p.x));
+    p.inv = Math.max(0, p.inv - dt);
+    const now = time * 1000;
+    if ((keys.has(' ') || keys.has('spacebar') || mouseDown) && G.state === 'playing' && OI.canFire(now, G.lastShot, G.shots.length)) {
+      G.lastShot = now;
+      G.shots.push({ x: p.x + p.w / 2, y: p.y - 6, g: Array.from({ length: 8 }, glyph), re: 0 });
+    }
+  }
+
+  function shotBox(s) { return { x: s.x - 5, y: s.y - 10, w: 10, h: 24 }; }
+
+  function updateShots(dt) {
+    for (const s of G.shots) {
+      s.y -= 520 * dt;
+      s.re -= dt;
+      if (s.re <= 0) { s.re = 0.08; s.g[(Math.random() * s.g.length) | 0] = glyph(); s.g[0] = glyph(); }
+    }
+    G.shots = G.shots.filter(s => {
+      if (s.y < -130) return false;
+      if (G.state !== 'playing') return true;
+      const box = shotBox(s);
+      const inMeeting = G.boss && G.boss.kind === 'meeting'; // the wave is in the meeting: shots pass through
+      for (const e of G.formation.enemies) {
+        if (e.alive && !inMeeting && OI.hits(box, { x: e.x, y: e.y, w: OI.ENEMY, h: OI.ENEMY })) {
+          e.alive = false;
+          G.score += OI.points('service', G.wave);
+          pop(`${e.service.label}: ${e.service.error}`, e.x + 20, e.y + 10, '#ff6b6b');
+          burst(e.x + 20, e.y + 20, e.service.color === '#24292f' ? '#ffffff' : e.service.color);
+          return false;
+        }
+      }
+      const c = G.creep;
+      if (c.alive) {
+        const sz = OI.creepSize(c.age);
+        if (OI.hits(box, { x: c.x - sz / 2, y: c.y - sz / 2, w: sz, h: sz })) {
+          c.alive = false;
+          G.score += OI.points('creep', G.wave);
+          pop(`Scope Creep: descoped! +${OI.points('creep', G.wave)}`, c.x, c.y + 10, '#d4ff3a');
+          burst(c.x, c.y, '#b6ff3a', 30);
+          return false;
+        }
+      }
+      const b = G.boss;
+      if (b && b.hp > 0 && OI.hits(box, b)) {
+        b.hp--; b.flash = 0.08;
+        burst(s.x, b.y + b.h, '#ff9900', 4);
+        if (b.hp <= 0) bossDown();
+        return false;
+      }
+      return true;
+    });
+  }
+
+  function updateFormation(dt) {
+    const f = G.formation;
+    const alive = f.enemies.filter(e => e.alive);
+    if (alive.length === 0) { waveCleared('All systems green'); return; }
+    f.speed = OI.formationSpeed(G.wave, alive.length / f.total, G.creep.alive);
+    OI.stepFormation(f, dt, W);
+    if (OI.invaded(f.enemies, PLAYER_Y)) { burst(G.player.x + 24, PLAYER_Y, '#00ff41', 40); gameOver(); return; }
+    G.enemyFire -= dt;
+    if (G.enemyFire <= 0) {
+      G.enemyFire = OI.enemyFireInterval(G.wave, Math.random());
+      const pick = alive[(Math.random() * alive.length) | 0];
+      const shooter = alive.filter(e => e.x === pick.x).reduce((a, e) => (e.y > a.y ? e : a), pick);
+      G.bullets.push(makeBullet('formation', shooter.x + OI.ENEMY / 2, shooter.y + 40, 0, 220));
+    }
+  }
+
+  function updateCreep(dt) {
+    const c = G.creep;
+    if (G.boss) return;
+    const f = G.formation;
+    const frac = f.total ? f.enemies.filter(e => e.alive).length / f.total : 1;
+    const plan = c.plan;
+    if (!c.spawned && (G.waveTime > plan.delay || frac <= plan.frac)) {
+      c.spawned = true; c.alive = true; c.age = 0;
+      c.dir = plan.from === 'left' ? 1 : plan.from === 'right' ? -1 : (Math.random() < 0.5 ? 1 : -1);
+      c.x = plan.from === 'left' ? -30 : plan.from === 'right' ? W + 30 : plan.x;
+      c.yOff = plan.from === 'top' ? -140 : 0;           // drops in from above when entering from the top
+      c.lane = rand(0, 22); c.phase = rand(0, Math.PI * 2); c.bob = rand(4, 10); c.bobSpeed = rand(1.4, 2.8);
+      pop('Scope Creep has entered the sprint', W / 2, 120, '#d4ff3a');
+    }
+    if (!c.alive) return;
+    c.age += dt;
+    c.x += c.dir * plan.speed * dt;
+    c.yOff = Math.min(0, c.yOff + 90 * dt);
+    const half = OI.creepSize(c.age) / 2;
+    if ((c.dir > 0 && c.x > W - half) || (c.dir < 0 && c.x < half)) c.dir = -c.dir;
+    c.y = 34 + half + c.lane + c.yOff + Math.sin(time * c.bobSpeed + c.phase) * c.bob;
+    c.line = Math.floor(c.age / 2.5) % CREEP_LINES.length;
+  }
+
+  function updateBoss(dt) {
+    const b = G.boss;
+    if (b.hp <= 0) return;
+    b.flash = Math.max(0, b.flash - dt);
+    b.x += b.dir * (b.kind === 'meeting' ? 150 : 110 + 10 * G.wave) * dt;
+    if (b.x < 20 || b.x > W - 20 - b.w) { b.dir = -b.dir; b.x = Math.max(20, Math.min(W - 20 - b.w, b.x)); }
+    b.fire -= dt;
+    if (b.fire <= 0) {
+      b.fire = OI.bossFireInterval(G.wave);
+      const spread = b.kind === 'meeting' ? [-0.5, 0, 0.5] : [-0.5, -0.25, 0, 0.25, 0.5];
+      for (const a of spread) {
+        G.bullets.push(makeBullet(b.kind, b.x + b.w / 2, b.y + b.h, Math.sin(a) * 220, Math.cos(a) * 220));
+      }
+    }
+  }
+
+  function makeBullet(source, cx, y, vx, vy) {
+    const { text, color } = OI.bulletLabel(source, Math.random());
+    const w = OI.bulletWidth(text);
+    return { x: cx - w / 2, y, vx, vy, w, h: 13, text, color };
+  }
+
+  function checkSecret(dt) {
+    G.idle += dt;
+    const typedCode = G.typed.endsWith('meeting');
+    if (OI.secretMeetingDue({ idleSec: G.idle, typed: G.typed, used: G.secretUsed, bossActive: !!G.boss, bossWave: OI.isBossWave(G.wave) }))
+      startMeeting(typedCode);
+    if (typedCode) G.typed = '';
+  }
+
+  function startMeeting(summoned) {
+    G.secretUsed = true; G.idle = 0; G.bullets = [];
+    const hp = Math.round(25 + 8 * G.wave);
+    G.boss = { kind: 'meeting', x: W / 2 - 60, y: 76, w: 120, h: 120, hp, max: hp, dir: Math.random() < 0.5 ? 1 : -1, fire: 2.4, flash: 0 };
+    G.banner = { text: 'UNEXPECTED MEETING', sub: summoned ? 'You asked for this.' : 'Looks like you\'re free… "Quick sync" (60 min)', t: 2.4, color: '#7fb2ff' };
+  }
+
+  function bossDown() {
+    const b = G.boss;
+    if (b.kind === 'meeting') {
+      G.score += OI.points('meeting', G.wave); G.lives++;
+      burst(b.x + b.w / 2, b.y + b.h / 2, '#7fb2ff', 70);
+      burst(b.x + b.w / 2, b.y + b.h / 2, '#d93025', 30);
+      pop(`Meeting declined +${OI.points('meeting', G.wave)}  +1 life`, b.x + b.w / 2, b.y + b.h + 20, '#7fb2ff');
+      G.bullets = [];
+      G.state = 'waveClear';
+      G.banner = { text: 'This meeting could have been an email', sub: '+1 life: you got your afternoon back', t: 2.5, color: '#7fb2ff',
+        next: () => { G.boss = null; G.state = 'playing'; } };
+      return;
+    }
+    G.score += OI.points('boss', G.wave);
+    burst(b.x + b.w / 2, b.y + b.h / 2, '#ff9900', 80);
+    burst(b.x + b.w / 2, b.y + b.h / 2, '#ffffff', 40);
+    pop(`AWS: incident resolved +${OI.points('boss', G.wave)}`, b.x + b.w / 2, b.y + b.h + 20, '#ff9900');
+    G.bullets = [];
+    G.state = 'waveClear';
+    G.banner = { text: 'us-east-1 restored', sub: 'Status page finally turned green', t: 2.5, color: '#ff9900', next: () => startWave(G.wave + 1) };
+  }
+
+  function waveCleared(sub) {
+    G.bullets = []; G.creep.alive = false;
+    G.state = 'waveClear';
+    G.banner = { text: `WAVE ${G.wave} CLEARED`, sub, t: 2, color: '#00ff41', next: () => startWave(G.wave + 1) };
+  }
+
+  function updateBullets(dt) {
+    const p = G.player, pbox = { x: p.x + 4, y: p.y + 4, w: p.w - 8, h: p.h - 6 };
+    G.bullets = G.bullets.filter(b => {
+      b.x += b.vx * dt; b.y += b.vy * dt;
+      if (b.y > H + 20 || b.x < -40 || b.x > W + 40) return false;
+      if (p.inv <= 0 && OI.hits({ x: b.x + b.w * 0.2, y: b.y, w: b.w * 0.6, h: b.h }, pbox)) {
+        G.lives--; p.inv = 1.5;
+        burst(p.x + 24, p.y + 12, '#00ff41', 30);
+        pop('Deploy failed', p.x + 24, p.y - 10, '#ff6b6b');
+        if (G.lives <= 0) gameOver();
+        return false;
+      }
+      return true;
+    });
+  }
+
+  // ---------- background matrix rain ----------
+  const rain = Array.from({ length: 40 }, (_, i) => ({ x: i * 20 + 6, y: rand(-600, 600), v: rand(30, 90), g: glyph() }));
+  function bgUpdate(dt) {
+    for (const r of rain) { r.y += r.v * dt; if (r.y > H + 20) { r.y = rand(-200, -20); r.g = glyph(); } if (Math.random() < 0.02) r.g = glyph(); }
+  }
+
+  // ---------- drawing ----------
+  function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+
+  function drawIcon(s, x, y, size, frame = 0) {
+    ctx.save();
+    ctx.translate(x + size / 2, y + size / 2 + (frame ? 1.5 : -1.5) * (size / 40));
+    const k = size / 40;
+    ctx.scale(k, k);
+    rr(-20, -20, 40, 40, 8); ctx.fillStyle = s.color; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = s.accent; ctx.strokeStyle = s.accent; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    const text = (t, px, dy = 0) => { ctx.font = `bold ${px}px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(t, 0, dy); };
+    switch (s.id) {
+      case 'github': // round cat head with ears
+        ctx.beginPath(); ctx.arc(0, 2, 11, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(-10, -3); ctx.lineTo(-9, -14); ctx.lineTo(-3, -8); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(10, -3); ctx.lineTo(9, -14); ctx.lineTo(3, -8); ctx.fill();
+        ctx.fillStyle = s.color; ctx.beginPath(); ctx.arc(-4, 1, 1.8, 0, 7); ctx.arc(4, 1, 1.8, 0, 7); ctx.fill();
+        break;
+      case 'claude': // starburst
+        ctx.lineWidth = 3.2;
+        for (let i = 0; i < 12; i++) { const a = i * Math.PI / 6 + (frame ? 0.12 : 0); const r2 = i % 2 ? 9 : 13; ctx.beginPath(); ctx.moveTo(Math.cos(a) * 3, Math.sin(a) * 3); ctx.lineTo(Math.cos(a) * r2, Math.sin(a) * r2); ctx.stroke(); }
+        break;
+      case 'snyk': // friendly guard dog face
+        ctx.beginPath(); ctx.ellipse(-10, -6, 4, 8, -0.4, 0, 7); ctx.ellipse(10, -6, 4, 8, 0.4, 0, 7); ctx.fill();
+        ctx.beginPath(); ctx.arc(0, 2, 10, 0, 7); ctx.fill();
+        ctx.fillStyle = s.color; ctx.beginPath(); ctx.arc(-4, 0, 1.8, 0, 7); ctx.arc(4, 0, 1.8, 0, 7); ctx.fill();
+        ctx.beginPath(); ctx.arc(0, 6, 2.4, 0, 7); ctx.fill();
+        break;
+      case 'website': // globe
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(0, 0, 12, 0, 7); ctx.stroke();
+        ctx.beginPath(); ctx.ellipse(0, 0, 5, 12, 0, 0, 7); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(-12, 0); ctx.lineTo(12, 0); ctx.moveTo(-10, -6); ctx.lineTo(10, -6); ctx.moveTo(-10, 6); ctx.lineTo(10, 6); ctx.stroke();
+        break;
+      case 'o365': // ring with a door
+        ctx.lineWidth = 6; ctx.beginPath(); ctx.arc(0, 0, 10, 0, 7); ctx.stroke();
+        ctx.fillRect(-2, -14, 4, 10);
+        break;
+      case 'teams': text('T', 26, 1); ctx.beginPath(); ctx.arc(11, -11, 4, 0, 7); ctx.fill(); break;
+      case 'slack': text('#', 30, 1); break;
+      case 'jira': // stacked chevrons
+        ctx.lineWidth = 3.5;
+        for (const dy of [-7, 0, 7]) { ctx.beginPath(); ctx.moveTo(-9, dy - 5); ctx.lineTo(0, dy + 4); ctx.lineTo(9, dy - 5); ctx.stroke(); }
+        break;
+      case 'confluence': // two swooshes
+        ctx.lineWidth = 4.5;
+        ctx.beginPath(); ctx.moveTo(-13, -2); ctx.quadraticCurveTo(-4, -14, 13, -6); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(13, 2); ctx.quadraticCurveTo(4, 14, -13, 6); ctx.stroke();
+        break;
+      case 'tempo': // clock
+        ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(0, 0, 12, 0, 7); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -8); ctx.moveTo(0, 0); ctx.lineTo(frame ? 6 : 5, frame ? 3 : 4); ctx.stroke();
+        break;
+      case 'meeting': // calendar invite with a red header and a big question mark
+        ctx.beginPath(); ctx.roundRect(-20, -20, 40, 12, [8, 8, 0, 0]); ctx.fill();
+        ctx.fillStyle = '#5f6368'; ctx.fillRect(-11, -24, 3, 8); ctx.fillRect(8, -24, 3, 8);
+        ctx.fillStyle = '#c9ced8';
+        for (let gx = -14; gx <= 14; gx += 7) for (let gy = -3; gy <= 15; gy += 6) ctx.fillRect(gx - 1, gy - 1, 3, 3);
+        ctx.fillStyle = s.accent; text(frame ? '?' : '!', 22, 6);
+        break;
+      case 'aws': // wordmark + smile arrow
+        text('aws', 15, -4); ctx.fillStyle = '#ffffff'; text('aws', 15, -4);
+        ctx.lineWidth = 2.5; ctx.strokeStyle = s.accent;
+        ctx.beginPath(); ctx.moveTo(-12, 6); ctx.quadraticCurveTo(0, 13, 12, 6); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(8, 4); ctx.lineTo(12, 6); ctx.lineTo(10, 10); ctx.stroke();
+        break;
+    }
+    ctx.restore();
+  }
+
+  function drawShot(s) {
+    ctx.font = `bold 15px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    s.g.forEach((ch, i) => {
+      const y = s.y + i * 14;
+      if (i === 0) { ctx.fillStyle = '#e8ffe8'; ctx.shadowColor = '#00ff41'; ctx.shadowBlur = 10; }
+      else { ctx.fillStyle = `rgba(0,255,65,${1 - i / s.g.length})`; ctx.shadowBlur = 0; }
+      ctx.fillText(ch, s.x, y);
+    });
+    ctx.shadowBlur = 0;
+  }
+
+  function drawCreep(c) {
+    const sz = OI.creepSize(c.age), r = sz / 2;
+    ctx.save(); ctx.translate(c.x, c.y);
+    ctx.beginPath();
+    for (let i = 0; i <= 24; i++) {
+      const a = i / 24 * Math.PI * 2, rr2 = r * (0.85 + 0.15 * Math.sin(a * 5 + time * 6));
+      i ? ctx.lineTo(Math.cos(a) * rr2, Math.sin(a) * rr2) : ctx.moveTo(Math.cos(a) * rr2, Math.sin(a) * rr2);
+    }
+    const g = ctx.createRadialGradient(0, -r * 0.3, 2, 0, 0, r);
+    g.addColorStop(0, '#f4ff8a'); g.addColorStop(1, '#5fae1f');
+    ctx.fillStyle = g; ctx.fill();
+    ctx.fillStyle = '#123'; ctx.beginPath(); ctx.arc(-r * 0.3, -r * 0.1, Math.max(2, r * 0.12), 0, 7); ctx.arc(r * 0.3, -r * 0.1, Math.max(2, r * 0.12), 0, 7); ctx.fill();
+    ctx.restore();
+    ctx.font = `bold 11px ${FONT}`; ctx.textAlign = 'center'; ctx.fillStyle = '#d4ff3a';
+    ctx.fillText('SCOPE CREEP', c.x, c.y + r + 10);
+    ctx.font = `10px ${FONT}`; ctx.fillStyle = '#a9c96a';
+    ctx.fillText(`"${CREEP_LINES[c.line]}"`, c.x, c.y + r + 22);
+  }
+
+  function drawBoss(b) {
+    if (b.hp <= 0) return;
+    ctx.globalAlpha = b.flash > 0 ? 0.55 : 1;
+    const st = BOSS_STYLE[b.kind];
+    drawIcon(st.icon, b.x, b.y, b.h, Math.floor(time * 2) % 2);
+    ctx.globalAlpha = 1;
+    // health bar
+    const bw = 360, bx = (W - bw) / 2, by = 48;
+    ctx.fillStyle = st.bg; ctx.fillRect(bx, by, bw, 10);
+    ctx.fillStyle = st.bar; ctx.fillRect(bx, by, bw * b.hp / b.max, 10);
+    ctx.strokeStyle = st.bar; ctx.strokeRect(bx, by, bw, 10);
+    ctx.font = `bold 12px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic'; ctx.fillStyle = st.text;
+    ctx.fillText(st.label, W / 2, by - 4);
+  }
+
+  function drawPlayer(p) {
+    if (p.inv > 0 && Math.floor(time * 12) % 2) return;
+    rr(p.x, p.y, p.w, p.h, 5); ctx.fillStyle = '#031a08'; ctx.fill();
+    ctx.strokeStyle = '#00ff41'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.font = `bold 16px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#00ff41';
+    ctx.fillText(Math.floor(time * 2) % 2 ? '>_' : '> ', p.x + p.w / 2, p.y + p.h / 2 + 1);
+    ctx.fillRect(p.x + p.w / 2 - 2, p.y - 6, 4, 6);
+  }
+
+  function drawHud() {
+    ctx.font = `bold 15px ${FONT}`; ctx.textBaseline = 'alphabetic'; ctx.fillStyle = '#00ff41';
+    ctx.textAlign = 'left'; ctx.fillText(`SCORE ${G.score}`, 14, 22);
+    ctx.textAlign = 'center'; ctx.fillText(`HIGH ${Math.max(G.high, G.score)}   WAVE ${G.wave}`, W / 2, 22);
+    ctx.textAlign = 'right'; ctx.fillText(`LIVES ${G.lives > 5 ? G.lives : '>_ '.repeat(Math.max(0, G.lives)).trim()}`, W - 14, 22);
+  }
+
+  function centerText(t, y, px, color, bold = true) {
+    ctx.font = `${bold ? 'bold ' : ''}${px}px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = color;
+    ctx.fillText(t, W / 2, y);
+  }
+
+  function drawTitle() {
+    ctx.shadowColor = '#00ff41'; ctx.shadowBlur = 16;
+    centerText('OUTAGE INVADERS', 110, 52, '#00ff41');
+    ctx.shadowBlur = 0;
+    centerText('Fight back against outage-based boredom', 155, 16, '#9fffb5', false);
+    const all = OI.SERVICES;
+    all.forEach((s, i) => {
+      const x = W / 2 - (all.length * 64) / 2 + i * 64 + 12;
+      drawIcon(s, x, 200, 40, Math.floor(time * 2) % 2);
+      ctx.font = `10px ${FONT}`; ctx.textAlign = 'center'; ctx.fillStyle = '#bbb'; ctx.fillText(s.label, x + 20, 254);
+    });
+    drawIcon(AWS, W / 2 - 150, 285, 56, Math.floor(time * 2) % 2);
+    ctx.font = `bold 14px ${FONT}`; ctx.textAlign = 'left'; ctx.fillStyle = '#ffb84d'; ctx.fillText('AWS OUTAGE — boss every 3rd wave', W / 2 - 80, 305);
+    ctx.fillStyle = '#d4ff3a'; ctx.fillText('SCOPE CREEP — grows if ignored, speeds everything up', W / 2 - 80, 330);
+    centerText('Move: ← → / A D / mouse    Fire: Space / click    Pause: P', 400, 14, '#cccccc', false);
+    if (Math.floor(time * 2) % 2) centerText('Press Enter or click to start', 460, 20, '#00ff41');
+    centerText(`High score: ${G.high}`, 510, 14, '#888', false);
+  }
+
+  function drawBanner(b) {
+    const a = Math.min(1, b.t * 2);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(0, 250, W, 90);
+    ctx.shadowColor = b.color; ctx.shadowBlur = 14;
+    centerText(b.text, 285, 32, b.color);
+    ctx.shadowBlur = 0;
+    centerText(b.sub, 320, 14, '#dddddd', false);
+    ctx.globalAlpha = 1;
+  }
+
+  function draw() {
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    ctx.font = `14px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    for (const r of rain) { ctx.fillStyle = 'rgba(0,255,65,0.09)'; ctx.fillText(r.g, r.x, r.y); ctx.fillStyle = 'rgba(0,255,65,0.04)'; ctx.fillText(r.g, r.x, r.y - 16); }
+
+    if (G.state === 'title') { drawTitle(); return; }
+
+    const frame = Math.floor(time * 2) % 2;
+    if (G.boss && G.boss.kind === 'meeting') ctx.globalAlpha = 0.18;
+    for (const e of G.formation.enemies) if (e.alive) drawIcon(e.service, e.x, e.y, OI.ENEMY, frame);
+    ctx.globalAlpha = 1;
+    if (G.boss) drawBoss(G.boss);
+    if (G.creep.alive) drawCreep(G.creep);
+    for (const s of G.shots) drawShot(s);
+    ctx.font = `bold 11px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    for (const b of G.bullets) {
+      ctx.fillStyle = 'rgba(0,0,0,0.8)'; ctx.fillRect(b.x, b.y, b.w, b.h);
+      ctx.strokeStyle = b.color; ctx.globalAlpha = 0.5; ctx.lineWidth = 1; ctx.strokeRect(b.x + 0.5, b.y + 0.5, b.w - 1, b.h - 1); ctx.globalAlpha = 1;
+      ctx.fillStyle = b.color; ctx.fillText(b.text, b.x + b.w / 2, b.y + b.h / 2 + 1);
+    }
+    if (G.state !== 'gameover') drawPlayer(G.player);
+    for (const p of G.parts) { ctx.globalAlpha = Math.min(1, p.t * 2); ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, 3, 3); }
+    ctx.globalAlpha = 1;
+    for (const p of G.pops) {
+      ctx.globalAlpha = Math.min(1, p.t); ctx.font = `bold 12px ${FONT}`; ctx.textAlign = 'center'; ctx.fillStyle = p.color;
+      ctx.fillText(p.text, Math.max(110, Math.min(W - 110, p.x)), p.y);
+    }
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = 'rgba(0,255,65,0.25)'; ctx.beginPath(); ctx.moveTo(0, PLAYER_Y + 30); ctx.lineTo(W, PLAYER_Y + 30); ctx.stroke();
+    drawHud();
+    if (G.banner) drawBanner(G.banner);
+
+    if (G.state === 'paused') {
+      ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(0, 0, W, H);
+      centerText('PAUSED', 270, 40, '#00ff41');
+      centerText('Waiting on vendor status update… press P or click to resume', 320, 14, '#ccc', false);
+    }
+    if (G.state === 'gameover') {
+      ctx.fillStyle = 'rgba(0,0,0,0.7)'; ctx.fillRect(0, 0, W, H);
+      ctx.shadowColor = '#ff4040'; ctx.shadowBlur = 16;
+      centerText('GAME OVER', 220, 52, '#ff4040');
+      ctx.shadowBlur = 0;
+      centerText('Ticket escalated', 270, 22, '#ffaaaa');
+      centerText(`Final score: ${G.score}   (wave ${G.wave})`, 330, 18, '#ffffff', false);
+      if (G.newHigh) centerText('NEW HIGH SCORE!', 365, 18, '#00ff41');
+      if (Math.floor(time * 2) % 2) centerText('Press Enter or click to restart', 430, 18, '#00ff41');
+    }
+  }
+
+  // ---------- loop ----------
+  let last = null;
+  function frame(t) {
+    const dt = last === null ? 0 : OI.clampDt((t - last) / 1000);
+    last = t;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  window.__OI_GAME = G; // handy for debugging in the console
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
